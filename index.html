@@ -164,6 +164,14 @@
         <span class="toggle-label">Pixel Outlines</span>
         <label class="toggle"><input type="checkbox" id="outline"><div class="toggle-track"></div><div class="toggle-thumb"></div></label>
       </div>
+      <div class="control-group" id="outlineThreshGroup" style="display:none;margin-top:-8px">
+        <label>Outline Sensitivity</label>
+        <div class="slider-wrap">
+          <input type="range" id="outlineThresh" min="5" max="60" value="22" step="1">
+          <span class="slider-val" id="outlineThreshVal">22</span>
+        </div>
+        <div class="hint">Low = more edges outlined · High = only strong contrasts</div>
+      </div>
 
       <button class="btn-process" id="processBtn" disabled>▶ PROCESS</button>
       <div class="progress-bar" id="progressBar"><div class="progress-fill" id="progressFill"></div></div>
@@ -576,18 +584,58 @@ function quantise(rgb,w,h,pal){
   return out;
 }
 
-// ── Pixel outlines ────────────────────────────────────────────────────────────
-function addOutlines(q,w,h){
+// ── Pixel outlines (selective / colour-aware) ─────────────────────────────────
+// Only outlines edges where the two colours differ significantly in LAB space
+// (i.e. genuinely different objects/regions, not just shading steps within
+// the same colour family). The threshold is tuned so orange→dark-orange is
+// ignored but orange→sky-blue or skin→hair is outlined.
+function addOutlines(q,w,h,palLab,THRESH=22){
   const out=new Uint8ClampedArray(q);
-  const diff=(ax,ay,bx,by)=>{
-    if(bx<0||bx>=w||by<0||by>=h) return false;
-    const ai=(ay*w+ax)*3,bi=(by*w+bx)*3;
-    return q[ai]!==q[bi]||q[ai+1]!==q[bi+1]||q[ai+2]!==q[bi+2];
+
+  // Pre-compute LAB for every pixel so we don't repeat the conversion
+  const labMap=new Float32Array(w*h*3);
+  for(let i=0;i<w*h;i++){
+    const [L,a,b]=rgbToLab(q[i*3],q[i*3+1],q[i*3+2]);
+    labMap[i*3]=L;labMap[i*3+1]=a;labMap[i*3+2]=b;
+  }
+
+  // ΔE threshold: below this = same region (shading), above = different object
+
+  const labDiff=(ai,bi)=>{
+    const dL=labMap[ai]-labMap[bi];
+    const da=labMap[ai+1]-labMap[bi+1];
+    const db=labMap[ai+2]-labMap[bi+2];
+    return Math.sqrt(dL*dL+da*da+db*db);
   };
+
+  const isContrastEdge=(x,y)=>{
+    const ci=(y*w+x)*3;
+    const neighbours=[[x+1,y],[x-1,y],[x,y+1],[x,y-1]];
+    for(const [nx,ny] of neighbours){
+      if(nx<0||nx>=w||ny<0||ny>=h) continue;
+      const ni=(ny*w+nx)*3;
+      // Skip same-colour neighbours
+      if(q[ci]===q[ni]&&q[ci+1]===q[ni+1]&&q[ci+2]===q[ni+2]) continue;
+      if(labDiff(ci,ni)>=THRESH) return true;
+    }
+    return false;
+  };
+
   for(let y=0;y<h;y++) for(let x=0;x<w;x++){
-    if(diff(x,y,x+1,y)||diff(x,y,x-1,y)||diff(x,y,x,y+1)||diff(x,y,x,y-1)){
-      const i=(y*w+x)*3;
-      out[i]=Math.round(q[i]*.38);out[i+1]=Math.round(q[i+1]*.38);out[i+2]=Math.round(q[i+2]*.38);
+    if(!isContrastEdge(x,y)){ continue; }
+    const i=(y*w+x)*3;
+    const L=labMap[i],a=labMap[i+1],b=labMap[i+2];
+    const targetL=Math.max(0,L-35);
+    let bestD=Infinity,bestC=null;
+    for(const e of palLab){
+      if(e.lab[0]>=L) continue;
+      const d=2*(targetL-e.lab[0])**2+(a-e.lab[1])**2+(b-e.lab[2])**2;
+      if(d<bestD){bestD=d;bestC=e.rgb;}
+    }
+    if(bestC){
+      out[i]=bestC[0];out[i+1]=bestC[1];out[i+2]=bestC[2];
+    } else {
+      out[i]=Math.round(q[i]*.3);out[i+1]=Math.round(q[i+1]*.3);out[i+2]=Math.round(q[i+2]*.3);
     }
   }
   return out;
@@ -607,6 +655,7 @@ const posteriseSlider=$('posterise'),posteriseVal=$('posteriseVal');
 const contrastSlider=$('contrast'),contrastVal=$('contrastVal');
 const satSlider=$('saturation'),satVal=$('saturationVal');
 const sharpenToggle=$('sharpen'),outlineToggle=$('outline');
+const outlineThreshGroup=$('outlineThreshGroup'),outlineThreshSlider=$('outlineThresh'),outlineThreshVal=$('outlineThreshVal');
 const progressBar=$('progressBar'),progressFill=$('progressFill'),statusMsg=$('statusMsg');
 const infoBar=$('infoBar'),infoPixels=$('infoPixels'),infoOutput=$('infoOutput'),infoPalette=$('infoPalette'),infoBlock=$('infoBlock');
 
@@ -636,6 +685,8 @@ pixelSizeSlider.addEventListener('input',()=>pixelSizeVal.textContent=pixelSizeS
 posteriseSlider.addEventListener('input',()=>posteriseVal.textContent=posteriseSlider.value);
 contrastSlider.addEventListener('input',()=>contrastVal.textContent=contrastSlider.value);
 satSlider.addEventListener('input',()=>satVal.textContent=satSlider.value);
+outlineThreshSlider.addEventListener('input',()=>outlineThreshVal.textContent=outlineThreshSlider.value);
+outlineToggle.addEventListener('change',()=>outlineThreshGroup.style.display=outlineToggle.checked?'':'none');
 
 browseBtn.addEventListener('click',()=>fileInput.click());
 dropZone.addEventListener('click',()=>fileInput.click());
@@ -676,6 +727,7 @@ processBtn.addEventListener('click',async()=>{
   const sat     = parseInt(satSlider.value);
   const doSharpen = sharpenToggle.checked;
   const doOutline = outlineToggle.checked;
+  const outlineThresh = parseInt(outlineThreshSlider.value);
 
   const pal    = PALETTES[selPalette];
   const palLab = buildPaletteLab(pal.colors);
@@ -711,7 +763,7 @@ processBtn.addEventListener('click',async()=>{
   let q=quantise(rgb,smallW,smallH,palLab);
 
   prog(75);
-  if(doOutline) q=addOutlines(q,smallW,smallH);
+  if(doOutline) q=addOutlines(q,smallW,smallH,palLab,outlineThresh);
 
   // Step 4 — write native pixel-art canvas
   const smallC=document.createElement('canvas');smallC.width=smallW;smallC.height=smallH;
